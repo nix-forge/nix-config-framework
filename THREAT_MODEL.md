@@ -26,7 +26,7 @@ receive repository secrets.
 | Threat | Control |
 | --- | --- |
 | Discovery imports an unintended file | Explicit layout contract, selector tests, and path validation |
-| A module change breaks consumers silently | Focused fixtures, flake checks, compatibility docs, and required review |
+| A module change breaks consumers silently | Typed targets that reject unknown settings, library tests, flake checks, compatibility docs, and required review |
 | CI executes untrusted input with write access | Empty default permissions, job scopes, pinned actions, and no fork secrets |
 | A dependency introduces a known flaw | Lockfile review, dependency review, CodeQL, and release gating |
 

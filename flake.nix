@@ -27,7 +27,7 @@
         };
       };
       moduleSchema = exportSchema "Nix module" (
-        value: builtins.isFunction value || builtins.isAttrs value
+        value: builtins.isPath value || builtins.isFunction value || builtins.isAttrs value
       );
     in
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
@@ -45,17 +45,25 @@
         { pkgs, ... }:
         let
           mkdocs = pkgs.python3.withPackages (python: [ python.mkdocs ]);
+          optionsReference = import ./flake/options-doc.nix {
+            inherit inputs pkgs;
+            inherit (nixpkgs) lib;
+          };
           documentationSite =
             pkgs.runCommand "nix-config-framework-documentation-site" { nativeBuildInputs = [ mkdocs ]; }
               ''
                 cp -R ${./docs} docs
                 cp -R ${./site} site
                 chmod -R u+w docs
+                cp ${optionsReference} docs/options.md
                 mkdocs build --config-file site/mkdocs.yml --site-dir "$out" --strict
               '';
         in
         {
-          packages.documentation-site = documentationSite;
+          packages = {
+            documentation-site = documentationSite;
+            options-reference = optionsReference;
+          };
           checks = {
             lib-tests = pkgs.runCommand "framework-lib-tests" { nativeBuildInputs = [ pkgs.nix-unit ]; } ''
               export HOME="$TMPDIR"
@@ -79,7 +87,13 @@
           # These exports are documentation, with no target executables.
           packagesFor = platform: inputs.self.packages.${platform.buildSystem};
         };
-        flakeModules.default = import ./flake-module.nix;
+        # A path gives the module a source location, and lets a flake that imports
+        # it twice evaluate it once.
+        flakeModules.default = ./flake-module.nix;
+        templates.default = {
+          path = ./examples/minimal;
+          description = "Standalone Home Manager homes with a reusable module";
+        };
       };
     };
 }

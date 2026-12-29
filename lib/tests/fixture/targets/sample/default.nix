@@ -1,9 +1,4 @@
-{
-  folderName,
-  modules,
-  label,
-}:
-{
-  inherit folderName label;
+{ label, modules, ... }: {
+  username = label;
   modules = [ modules.example ];
 }

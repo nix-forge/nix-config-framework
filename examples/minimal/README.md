@@ -20,13 +20,11 @@ From this directory, build the default profile for your current system:
 nix build
 cat result/home-files/.config/framework-example/settings
 cat result/home-files/.config/framework-example/profile
-nix flake check
 ```
 
 The first file contains `editor = vi`; the second contains
 `This file belongs to this profile.` Building creates a `result` symlink without
-changing your home. The check also verifies the activation script and Hello
-executable exist. `nix flake check` builds checks for the current system.
+changing your home.
 
 ## Trace a setting
 
@@ -57,7 +55,7 @@ Edit each `homes/<system>/default.nix` you keep and set your actual `username`
 and absolute `homeDirectory`. In `flake.nix`, update the `homeConfigurations`
 lookup to use your username. If you remove unused profiles, also set `systems`
 in the `mkFlake` module to the remaining system names, for example
-`systems = [ "x86_64-linux" ];`. Checks and packages are generated for that list.
+`systems = [ "x86_64-linux" ];`. Packages are generated for that list.
 Keep `home.stateVersion` at its initial value when updating inputs; consult
 [Home Manager's release notes](https://nix-community.github.io/home-manager/release-notes.xhtml)
 before changing state compatibility.
@@ -80,8 +78,6 @@ the profile contains your correct account details, activate as that user:
 Activation changes your home. Home Manager reports existing files that would
 collide with managed files; review and move those files yourself. Do not run the
 example's Alice profile as your real account or run its activation with `sudo`.
-The assertions in `checks.generated-home` describe the original example. Update
-them when you intentionally change its behavior.
 
 ## Update and verify
 
@@ -89,7 +85,6 @@ them when you intentionally change its behavior.
 
 ```sh
 nix flake update nixpkgs home-manager
-nix flake check
 nix build
 ```
 

@@ -51,6 +51,32 @@ When upgrading the framework:
 
 [release-history]: https://github.com/nix-forge/nix-config-framework/releases
 
+## Typed targets
+
+Target specifications were plain attribute sets, and a setting the framework did
+not know was ignored. They are now modules with declared options. Check these
+points when you upgrade past `v0.1.12`:
+
+| Before | Now |
+| --- | --- |
+| Unknown settings were ignored. | They are errors. Remove them, or declare them in `nixConfigFramework.defaults`. |
+| `nixpkgs` was an undocumented alias of `nixpkgsArgs`, and `hostname` of `hostName`. | Use `nixpkgsArgs` and `hostName`. |
+| `config` in a specification was the flake's configuration, and other flake-parts arguments were available. | `config` is the target's own. Use `self`, `inputs` or `withSystem`. |
+| `folderName` named the target's directory. | Use `name`. |
+| `networking.hostName`, `useGlobalPkgs`, `useUserPackages` and `backupFileExtension` conflicted with your definition. | They are defaults, and your definition wins. |
+| An attached home had `nix.package = null`, so it could not use `nix.settings`. | Home Manager's own default applies: the host's Nix. Set `nix.package = lib.mkForce null` to restore the old value, which Determinate's Home Manager module needs. |
+| An attached home without `uid` had it reset to `null`. | It follows the host's account. |
+| `extraSpecialArgs` of a home was ignored when attached. | It applies there too, except in `imports`. |
+| `lib.readTargetSpecs` and `lib.nixpkgsArgs` were exported. | Read `nixConfigFramework.hosts` and `nixConfigFramework.homes`. |
+| Unknown keys in a `modules/shared/` envelope were ignored. | Unknown keys beside a class key, and variants of a class name such as `home-manager`, are errors. Use `nixos`, `homeManager` and `darwin`. |
+| A directory below `modules/` without `.nix` files was an empty selector. | It is not a selector. Remove it from the `modules` of your targets. |
+| Any `nix-darwin` input worked. | A `nix-darwin` input must include [nix-darwin #1690](https://github.com/nix-darwin/nix-darwin/pull/1690), merged on 2026-11-22, because the framework imports `inputs.nix-darwin.flakeModules.nix-darwin`. Update it, or leave it out if no target needs it. |
+
+A home that sets `system` keeps its `homeConfigurations` name. Removing `system`
+makes it portable and moves it to `legacyPackages.<system>.homeConfigurations`.
+Commands that name it as `.#homeConfigurations."alice@work"` still work; Nix code
+that reads `self.homeConfigurations` must change.
+
 ## Release notes for maintainers
 
 The onboarding work is unreleased until a maintainer publishes it. A release
@@ -60,5 +86,5 @@ Record the tested input revisions, native build results and known limits.
 Record any manual consumer build evidence separately from the library test results.
 
 These are release requirements for future changes, not retroactive guarantees
-about existing tags. The README's `v0.1.0` input example remains a versioned API
+about existing tags. The README's `v0.1.12` input example remains a versioned API
 entry point; the complete consumer's newer commit demonstrates current behavior.
