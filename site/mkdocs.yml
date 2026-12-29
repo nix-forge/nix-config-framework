@@ -32,6 +32,7 @@ validation:
 nav:
   - Overview: index.md
   - Getting started: getting-started.md
+  - Options reference: options.md
   - Compatibility and upgrades: compatibility.md
   - Project:
       - OpenSSF baseline: openssf-baseline.md

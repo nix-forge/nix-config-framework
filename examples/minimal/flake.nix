@@ -32,7 +32,6 @@
         in
         {
           packages.default = home.activationPackage;
-
         };
     };
 }

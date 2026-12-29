@@ -4,251 +4,298 @@
   config,
   withSystem,
   self,
+  flake-parts-lib,
   ...
 }@flakeArgs:
 let
+  inherit (builtins) attrNames;
+  inherit (lib) mkOption types;
   frameworkLib = import ./lib { inherit lib; };
   cfg = config.nixConfigFramework;
   inherit (cfg) root;
   moduleArgs = flakeArgs // {
     inherit root;
   };
-
+  publish =
+    if cfg.publishedModuleArgs == { } then
+      lib.id
+    else
+      frameworkLib.publishModule {
+        scope = root + "/modules";
+        args = cfg.publishedModuleArgs;
+      };
   modulesFor =
     localClass: sharedClass:
-    frameworkLib.disjoint (frameworkLib.mkModuleSet (root + "/modules/${localClass}")) (
-      frameworkLib.mkSharedModuleSet {
-        args = moduleArgs;
-        class = sharedClass;
-        root = root + "/modules/shared";
-      }
+    lib.mapAttrs (_: publish) (
+      frameworkLib.disjoint (frameworkLib.mkModuleSet (root + "/modules/${localClass}")) (
+        frameworkLib.mkSharedModuleSet {
+          args = moduleArgs;
+          class = sharedClass;
+          root = root + "/modules/shared";
+        }
+      )
     );
-  nixosModules = modulesFor "nixos" "nixos";
-  homeModules = modulesFor "home" "homeManager";
-  darwinModules = modulesFor "darwin" "darwin";
-
-  homes = frameworkLib.readTargetSpecs {
-    root = root + "/homes";
-    modules = homeModules;
-    args = moduleArgs;
-  };
-  nixosHosts = frameworkLib.readTargetSpecs {
-    root = root + "/hosts/nixos";
-    modules = nixosModules;
-    args = moduleArgs;
-  };
-  darwinHosts = frameworkLib.readTargetSpecs {
-    root = root + "/hosts/darwin";
-    modules = darwinModules;
-    args = moduleArgs;
+  inherit (config.flake) darwinModules homeModules nixosModules;
+  moduleCatalog = {
+    nixos = nixosModules;
+    homeManager = homeModules;
+    darwin = darwinModules;
   };
 
-  homeId = spec: "${spec.username}@${spec.name}";
-  homesById = lib.listToAttrs (
-    map (spec: lib.nameValuePair (homeId spec) spec) (lib.attrValues homes)
-  );
+  homesById = lib.mapAttrs' (_: home: lib.nameValuePair (frameworkLib.homeId home) home) cfg.homes;
   resolveHome =
-    id: homesById.${id} or (throw "nix-config-framework: host references unknown home '${id}'");
+    host: id:
+    homesById.${id}
+      or (throw "nix-config-framework: host '${host.name}' attaches unknown home '${id}'; known homes: ${lib.concatStringsSep ", " (attrNames homesById)}");
 
-  mkSpecialArgs =
-    kind: target: system: name: extra:
+  # Arguments every generated configuration receives, attached homes included.
+  commonArgs =
+    { system, perSystemArgs }:
     cfg.extraSpecialArgs
-    // (cfg.extraSpecialArgsFor { inherit kind target; })
     // {
       inherit inputs self system;
-      configName = name;
+      inherit (perSystemArgs) inputs' self';
+    };
+  # Arguments that differ between the homes of one host.
+  targetArgs =
+    kind: target: configName:
+    cfg.extraSpecialArgsFor { inherit kind target; }
+    // {
+      inherit configName;
       targetName = target.name;
-    }
-    // extra;
-
-  mkHomeModule =
-    {
-      username,
-      home,
-      extraModules ? [ ],
-      hostSystem,
-    }:
-    { lib, ... }: {
-      imports = frameworkLib.targetModules home ++ extraModules;
-      _module.args =
-        cfg.extraSpecialArgs
-        // (cfg.extraSpecialArgsFor {
-          kind = "home";
-          target = home;
-        })
-        // {
-          inherit (home) system;
-          configName = homeId home;
-          targetName = home.name;
-        };
-      home = {
-        username = lib.mkForce username;
-        homeDirectory = lib.mkForce home.homeDirectory;
-        uid = lib.mkForce (home.uid or null);
-      };
-      assertions = [
-        {
-          assertion = home.system == hostSystem;
-          message = "Attached home '${home.name}' targets ${home.system}, but its host supplies ${hostSystem} packages.";
-        }
-      ];
-      nix.package = lib.mkForce null;
-      programs.home-manager.enable = true;
     };
 
-  hmConnectionModule =
-    platform: host: _:
+  homeIdentity =
+    {
+      home,
+      system,
+      username ? home.username,
+    }:
+    { lib, ... }: {
+      home = {
+        username = lib.mkForce username;
+        homeDirectory = lib.mkForce (frameworkLib.homeDirectoryFor { inherit home system username; });
+        uid = lib.mkIf (home.uid != null) (lib.mkForce home.uid);
+      };
+      programs.home-manager.enable = lib.mkDefault true;
+    };
+
+  attachedHome =
+    host: username: connection:
     let
-      connections = host.homes or { };
-      users = lib.mapAttrs (
-        username: connection:
-        let
-          home = resolveHome connection.config;
-        in
-        mkHomeModule {
-          inherit username home;
-          hostSystem = host.system;
-          extraModules = connection.extraModules or [ ];
-        }
-      ) connections;
-      declaredUsers = lib.mapAttrs (
-        _username: connection:
-        let
-          home = resolveHome connection.config;
-        in
-        (connection.user or { }) // { home = lib.mkDefault home.homeDirectory; }
-      ) (lib.filterAttrs (_: connection: connection ? user) connections);
-      declaredShells = lib.unique (
-        lib.filter (shell: shell != null) (
-          map (connection: (connection.user or { }).shell or null) (lib.attrValues connections)
-        )
-      );
+      home = resolveHome host connection.config;
     in
     {
       imports = [
-        (
-          if platform == "nixos" then
-            inputs.home-manager.nixosModules.home-manager
-          else
-            inputs.home-manager.darwinModules.home-manager
-        )
+        (homeIdentity {
+          inherit home username;
+          inherit (host) system;
+        })
+      ]
+      ++
+        lib.warnIf (!home.standalone && home.nixpkgsArgs != { })
+          "nix-config-framework: home '${home.name}' sets nixpkgsArgs, which attached homes ignore; configure the host instead."
+          (frameworkLib.targetModules home ++ connection.extraModules);
+      _module.args = targetArgs "home" home (frameworkLib.homeId home) // home.extraSpecialArgs;
+      assertions = [
+        {
+          assertion = builtins.elem host.system home.systems;
+          message = "Home '${home.name}' supports ${lib.concatStringsSep ", " home.systems}, but host '${host.name}' supplies ${host.system} packages.";
+        }
       ];
+    };
+
+  homeManagerModule =
+    platform: perSystemArgs: host:
+    let
+      accounts = lib.filterAttrs (_: connection: connection.user != null) host.homes;
+      loginShells = lib.unique (
+        lib.filter (shell: shell != null) (
+          map (connection: connection.user.shell or null) (lib.attrValues accounts)
+        )
+      );
+    in
+    { lib, ... }:
+    {
+      imports = [ host.inputs.home-manager."${platform}Modules".home-manager ];
       home-manager = {
-        useGlobalPkgs = true;
-        useUserPackages = true;
-        backupFileExtension = "hm.old";
-        # Home Manager's extraSpecialArgs are shared by every attached user and
-        # take precedence over each user's _module.args. Keep target-specific
-        # arguments in mkHomeModule so one host cannot shadow its homes' args.
+        useGlobalPkgs = lib.mkDefault true;
+        useUserPackages = lib.mkDefault true;
+        backupFileExtension = lib.mkDefault "hm.old";
+        # Every attached home shares these, and they take precedence over
+        # `_module.args`, so arguments specific to one home belong in
+        # `attachedHome`.
         extraSpecialArgs =
-          removeAttrs
-            (
-              cfg.extraSpecialArgs
-              // {
-                inherit inputs self;
-                inherit (host) system;
-              }
-              // (host.homeManagerExtraSpecialArgs or { })
-            )
-            [
-              "configName"
-              "targetName"
-            ];
-        inherit users;
+          commonArgs {
+            inherit (host) system;
+            inherit perSystemArgs;
+          }
+          // host.homeManagerExtraSpecialArgs;
+        users = lib.mapAttrs (attachedHome host) host.homes;
       };
-      users.users = declaredUsers;
+      users.users = lib.mapAttrs (
+        username: connection:
+        connection.user
+        // lib.optionalAttrs (!(connection.user ? home)) {
+          # Ahead of the default NixOS derives from the name of a normal user.
+          home = lib.mkOverride 900 (
+            frameworkLib.homeDirectoryFor {
+              home = resolveHome host connection.config;
+              inherit (host) system;
+              inherit username;
+            }
+          );
+        }
+      ) accounts;
     }
-    // lib.optionalAttrs (platform == "darwin" && declaredShells != [ ]) {
-      # nix-darwin only generates /etc/shells for this option. Register each
-      # explicitly assigned login shell so macOS accepts the same path used by
-      # users.users.<name>.shell.
-      environment.shells = declaredShells;
+    // lib.optionalAttrs (platform == "darwin" && loginShells != [ ]) {
+      # macOS accepts a login shell only when /etc/shells lists it, which
+      # nix-darwin generates from this option.
+      environment.shells = loginShells;
     };
 
   mkHost =
-    platform: builder: host:
+    platform: host:
     withSystem host.system (
-      { inputs', self', ... }:
-      builder {
+      perSystemArgs:
+      host.builder {
         inherit (host) system;
-        specialArgs = mkSpecialArgs platform host host.system host.name (
-          {
-            inherit
-              inputs'
-              self'
-              homeModules
-              homesById
-              ;
+        specialArgs =
+          commonArgs {
+            inherit (host) system;
+            inherit perSystemArgs;
           }
-          // (host.specialArgs or { })
-        );
+          // targetArgs platform host host.name
+          // {
+            inherit homeModules homesById;
+          }
+          // host.specialArgs;
         modules = [
-          { networking.hostName = host.hostName or host.hostname or host.name; }
-          { nixpkgs = frameworkLib.nixpkgsArgs host; }
-          (lib.optionalAttrs (platform == "nixos") {
-            nixpkgs.buildPlatform = lib.mkDefault (host.buildSystem or host.system);
-            nixpkgs.hostPlatform = lib.mkDefault host.system;
-          })
+          { networking.hostName = lib.mkDefault host.hostName; }
+          { nixpkgs = host.nixpkgsArgs; }
         ]
-        ++ lib.optionals ((host.homes or { }) != { }) [ (hmConnectionModule platform host) ]
+        ++ lib.optional (platform == "nixos") {
+          nixpkgs = {
+            hostPlatform = lib.mkDefault host.system;
+            buildPlatform = lib.mkIf (host.buildSystem != null) (lib.mkDefault host.buildSystem);
+          };
+        }
+        ++ lib.optional (host.homes != { }) (homeManagerModule platform perSystemArgs host)
         ++ frameworkLib.targetModules host;
       }
     );
 
   mkStandaloneHome =
-    home:
-    withSystem home.system (
-      { inputs', self', ... }:
-      let
-        pkgs = import inputs.nixpkgs (
-          (import ./flake/platform-args.nix {
-            buildSystem = home.buildSystem or home.system;
-            hostSystem = home.system;
-          })
-          // frameworkLib.nixpkgsArgs home
-        );
-      in
-      inputs.home-manager.lib.homeManagerConfiguration {
-        inherit pkgs;
-        extraSpecialArgs = mkSpecialArgs "home" home home.system (homeId home) (
-          { inherit inputs' self'; } // (home.extraSpecialArgs or { })
-        );
-        modules = [
-          {
-            home = {
-              username = lib.mkForce home.username;
-              homeDirectory = lib.mkForce home.homeDirectory;
-              uid = lib.mkForce (home.uid or null);
-            };
-            programs.home-manager.enable = true;
+    system: home:
+    withSystem system (
+      perSystemArgs:
+      home.inputs.home-manager.lib.homeManagerConfiguration {
+        pkgs = import home.inputs.nixpkgs (
+          import ./flake/platform-args.nix {
+            buildSystem = if home.buildSystem != null then home.buildSystem else system;
+            hostSystem = system;
           }
-        ]
-        ++ frameworkLib.targetModules home;
+          // home.nixpkgsArgs
+        );
+        extraSpecialArgs =
+          commonArgs { inherit perSystemArgs system; }
+          // targetArgs "home" home (frameworkLib.homeId home)
+          // home.extraSpecialArgs;
+        modules = [ (homeIdentity { inherit home system; }) ] ++ frameworkLib.targetModules home;
       }
     );
+
+  standaloneHomes = lib.filterAttrs (_: home: home.standalone) homesById;
+
+  targetOption =
+    class: modules: description:
+    mkOption {
+      type = types.lazyAttrsOf (
+        frameworkLib.targetType {
+          inherit class inputs;
+          inherit (config) systems;
+          modules = [ cfg.defaults.${class} ];
+          specialArgs = {
+            inherit
+              flake-parts-lib
+              inputs
+              modules
+              root
+              self
+              withSystem
+              ;
+          };
+        }
+      );
+      default = { };
+      inherit description;
+    };
+  defaultsOption =
+    class:
+    mkOption {
+      type = types.deferredModule;
+      default = { };
+      example = lib.literalExpression "{ modules = [ ./modules/baseline.nix ]; }";
+      description = ''
+        Module merged into every ${class} target. Its `modules` follow those of
+        the target unless ordered with `lib.mkBefore`. It can also declare
+        options, which lets an extension read further settings from target
+        specifications.
+      '';
+    };
 in
 {
-  imports = [ inputs.flake-parts.flakeModules.modules ];
+  imports = [
+    inputs.flake-parts.flakeModules.modules
+  ]
+  ++ lib.optional (inputs ? home-manager) inputs.home-manager.flakeModules.home-manager
+  ++ lib.optional (inputs ? nix-darwin) inputs.nix-darwin.flakeModules.nix-darwin;
 
   options.nixConfigFramework = {
-    root = lib.mkOption {
-      type = lib.types.path;
+    root = mkOption {
+      type = types.path;
       description = "Repository root containing modules/, hosts/, and homes/.";
     };
-    extraSpecialArgs = lib.mkOption {
-      type = lib.types.attrs;
+    hosts = {
+      nixos = targetOption "nixos" nixosModules ''
+        NixOS hosts, exported as `nixosConfigurations`. Each directory below
+        {file}`hosts/nixos/` with a {file}`default.nix` defines one.
+      '';
+      darwin = targetOption "darwin" darwinModules ''
+        nix-darwin hosts, exported as `darwinConfigurations`. Each directory
+        below {file}`hosts/darwin/` with a {file}`default.nix` defines one.
+      '';
+    };
+    homes = targetOption "home" homeModules ''
+      Home Manager homes. Each directory below {file}`homes/` with a
+      {file}`default.nix` defines one.
+    '';
+    defaults = lib.genAttrs [ "nixos" "darwin" "home" ] defaultsOption;
+    extraSpecialArgs = mkOption {
+      type = types.lazyAttrsOf types.raw;
       default = { };
       description = "Arguments supplied to every generated NixOS, nix-darwin, and Home Manager module.";
     };
-    extraSpecialArgsFor = lib.mkOption {
-      type = lib.types.addCheck lib.types.raw builtins.isFunction;
+    publishedModuleArgs = mkOption {
+      type = types.lazyAttrsOf types.raw;
+      default = { };
+      example = lib.literalExpression "{ inputs = _: inputs; }";
+      description = ''
+        Module arguments bound into the exported modules below {file}`modules/`.
+        Each value receives the arguments of the evaluating module system and
+        returns the value of the named argument. Bound values replace those of
+        the consumer.
+      '';
+    };
+    extraSpecialArgsFor = mkOption {
+      type = types.addCheck types.raw builtins.isFunction;
       default = _: { };
       description = "Function receiving { kind, target } and returning target-specific special arguments.";
     };
-    inventory = lib.mkOption {
-      type = lib.types.attrs;
+    inventory = mkOption {
+      type = types.lazyAttrsOf types.raw;
       readOnly = true;
-      description = "Resolved target specifications for in-flake extensions.";
+      description = "Module catalogs and evaluated target specifications, for extensions in the same flake.";
     };
   };
 
@@ -258,39 +305,39 @@ in
       "aarch64-linux"
       "aarch64-darwin"
     ];
-    nixConfigFramework.inventory = {
-      modules = {
-        nixos = nixosModules;
-        homeManager = homeModules;
-        darwin = darwinModules;
-      };
-      homes = homesById;
+    nixConfigFramework = {
       hosts = {
-        nixos = nixosHosts;
-        darwin = darwinHosts;
+        nixos = frameworkLib.discoverTargets (root + "/hosts/nixos");
+        darwin = frameworkLib.discoverTargets (root + "/hosts/darwin");
+      };
+      homes = frameworkLib.discoverTargets (root + "/homes");
+      inventory = {
+        modules = moduleCatalog;
+        homes = homesById;
+        inherit (cfg) hosts;
       };
     };
+    # The home-manager command and `nix build` look here first. It is the only
+    # place that can hold a home which supports several systems.
+    perSystem = { system, ... }: {
+      legacyPackages =
+        let
+          homes = lib.filterAttrs (_: home: builtins.elem system home.systems) standaloneHomes;
+        in
+        lib.optionalAttrs (homes != { }) {
+          homeConfigurations = lib.mapAttrs (_: mkStandaloneHome system) homes;
+        };
+    };
     flake = {
-      modules = {
-        nixos = nixosModules;
-        homeManager = homeModules;
-        darwin = darwinModules;
-      };
-      inherit nixosModules;
-      inherit homeModules;
-      inherit darwinModules;
-      # A profile attached to a NixOS or nix-darwin host can depend on
-      # host-provided services or privileged runtime storage. Do not expose
-      # those profiles as independently switchable, where such guarantees
-      # would silently disappear. Homes remain standalone by default for
-      # backwards compatibility.
-      homeConfigurations = lib.mapAttrs (_: mkStandaloneHome) (
-        lib.filterAttrs (_: home: (home.standalone or true)) homesById
+      modules = moduleCatalog;
+      nixosModules = modulesFor "nixos" "nixos";
+      homeModules = modulesFor "home" "homeManager";
+      darwinModules = modulesFor "darwin" "darwin";
+      homeConfigurations = lib.mapAttrs (_: home: mkStandaloneHome home.system home) (
+        lib.filterAttrs (_: home: home.system != null) standaloneHomes
       );
-      nixosConfigurations = lib.mapAttrs (_: mkHost "nixos" inputs.nixpkgs.lib.nixosSystem) nixosHosts;
-      darwinConfigurations = lib.mapAttrs (
-        _: mkHost "darwin" inputs.nix-darwin.lib.darwinSystem
-      ) darwinHosts;
+      nixosConfigurations = lib.mapAttrs (_: mkHost "nixos") cfg.hosts.nixos;
+      darwinConfigurations = lib.mapAttrs (_: mkHost "darwin") cfg.hosts.darwin;
     };
   };
 }
